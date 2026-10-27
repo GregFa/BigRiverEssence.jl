@@ -161,7 +161,8 @@ end
 
 """
 
-    _ajive_check_ranks(Xs, init_ranks, joint_rank, indiv_ranks = nothing)
+    _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}, 
+    joint_rank::Union{Nothing,Int}, indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
 
 Check the validity of the initial, joint, and individual ranks for AJIVE data blocks.
 
@@ -175,7 +176,7 @@ Check the validity of the initial, joint, and individual ranks for AJIVE data bl
 - `ArgumentError` if any of the ranks are out of their valid ranges.
 """
 function _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}, 
-    joint_rank::Int, indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
+    joint_rank::Union{Nothing,Int}, indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
 
     k = length(Xs)
     length(init_ranks) == k ||
@@ -393,7 +394,7 @@ with the given dimensions.
 """
 function _ajive_random_direction_samples(n::Int, dims::Vector{Int};
     n_samples::Int = 1000,
-    rng::AbstractRNG = Random.default_rng())
+    rng::AbstractRNG = StableRNG(2026)) #Random.default_rng())
 
     # Validate the input parameters for generating random direction samples
     n > 0 || throw(ArgumentError("ambient sample-space dimension n must be positive"))

@@ -1,7 +1,7 @@
 module BigRiverEssence
 
 
-using LinearAlgebra, Statistics, Random
+using LinearAlgebra, Statistics, Random, StableRNGs
 
 
 include("utils.jl")
