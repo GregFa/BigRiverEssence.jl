@@ -37,9 +37,10 @@ The package currently implements the following methods:
 * Canonical Correlation Analysis (CCA)[^5]
 * Sparse Canonical Correlation Analysis (SCCA)[^6]
 * Joint and Individual Variation Explained (JIVE)[^7]
-* Partial Least Squares Kernel Regression (PLSkern)[^8]
-* Partial Least Squares Discriminant Analysis (PLSDA)[^9]
-* Sparse Partial Least Squares Discriminant Analysis (SPLSDA)[^10][^11]
+* Angle-based Joint and Individual Variation Explained (JIVE)[^8] 
+* Partial Least Squares Kernel Regression (PLSkern)[^9]
+* Partial Least Squares Discriminant Analysis (PLSDA)[^10]
+* Sparse Partial Least Squares Discriminant Analysis (SPLSDA)[^11][^12]
 
 ## Installation 
 
@@ -89,11 +90,13 @@ If you have questions about contributing or using `BigRiverEssence` package, ple
 
 [^7]: Lock, E. F., Hoadley, K. A., Marron, J. S., & Nobel, A. B. (2013). *Joint and Individual Variation Explained (JIVE) for Integrated Analysis of Multiple Data Types*. Annals of Applied Statistics, 7(1), 523–542.
 
-[^8]: Dayal, B. S., & MacGregor, J. F. (1997). *Improved PLS Algorithms*. Journal of Chemometrics, 11(1), 73–85.
+[^8] Feng, Q., Jiang, M., Hannig, J., Marron, J. S. (2018). *Angle-based joint and individual variation explained. Journal of Multivariate Analysis*, 166, 241–265. https://doi.org/10.1016/j.jmva.2018.03.008
 
-[^9]: Pérez-Enciso, M., Tenenhaus, M. Prediction of clinical outcome with microarray data: a partial least squares discriminant analysis (PLS-DA) approach. Hum Genet 112, 581–592 (2003). https://doi.org/10.1007/s00439-003-0921-9
+[^9]: Dayal, B. S., & MacGregor, J. F. (1997). *Improved PLS Algorithms*. Journal of Chemometrics, 11(1), 73–85.
 
-[^10]: Lê Cao, K.-A., Boitard, S., & Besse, P. (2011). *Sparse PLS Discriminant Analysis: Biologically Relevant Feature Selection and Graphical Displays for Multiclass Problems*. BMC Bioinformatics, 12, 253. 
+[^10]: Pérez-Enciso, M., Tenenhaus, M. Prediction of clinical outcome with microarray data: a partial least squares discriminant analysis (PLS-DA) approach. Hum Genet 112, 581–592 (2003). https://doi.org/10.1007/s00439-003-0921-9
 
-[^11]: Lê Cao, K.-A., Rossouw, D., Robert-Granié, C., & Besse, P. (2008). *A Sparse PLS for Variable Selection when Integrating Omics Data*. Statistical Applications in Genetics and Molecular Biology, 7(1), Article 35. 
+[^11]: Lê Cao, K.-A., Boitard, S., & Besse, P. (2011). *Sparse PLS Discriminant Analysis: Biologically Relevant Feature Selection and Graphical Displays for Multiclass Problems*. BMC Bioinformatics, 12, 253. 
+
+[^12]: Lê Cao, K.-A., Rossouw, D., Robert-Granié, C., & Besse, P. (2008). *A Sparse PLS for Variable Selection when Integrating Omics Data*. Statistical Applications in Genetics and Molecular Biology, 7(1), Article 35. 
 
