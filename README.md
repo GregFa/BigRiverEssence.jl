@@ -37,7 +37,7 @@ The package currently implements the following methods:
 * Canonical Correlation Analysis (CCA)[^5]
 * Sparse Canonical Correlation Analysis (SCCA)[^6]
 * Joint and Individual Variation Explained (JIVE)[^7]
-* Angle-based Joint and Individual Variation Explained (JIVE)[^8] 
+* Angle-based Joint and Individual Variation Explained (AJIVE)[^8]
 * Partial Least Squares Kernel Regression (PLSkern)[^9]
 * Partial Least Squares Discriminant Analysis (PLSDA)[^10]
 * Sparse Partial Least Squares Discriminant Analysis (SPLSDA)[^11][^12]
@@ -90,7 +90,7 @@ If you have questions about contributing or using `BigRiverEssence` package, ple
 
 [^7]: Lock, E. F., Hoadley, K. A., Marron, J. S., & Nobel, A. B. (2013). *Joint and Individual Variation Explained (JIVE) for Integrated Analysis of Multiple Data Types*. Annals of Applied Statistics, 7(1), 523–542.
 
-[^8] Feng, Q., Jiang, M., Hannig, J., Marron, J. S. (2018). *Angle-based joint and individual variation explained. Journal of Multivariate Analysis*, 166, 241–265. https://doi.org/10.1016/j.jmva.2018.03.008
+[^8]: Feng, Q., Jiang, M., Hannig, J., Marron, J. S. (2018). *Angle-based joint and individual variation explained. Journal of Multivariate Analysis*, 166, 241–265. https://doi.org/10.1016/j.jmva.2018.03.008
 
 [^9]: Dayal, B. S., & MacGregor, J. F. (1997). *Improved PLS Algorithms*. Journal of Chemometrics, 11(1), 73–85.
 

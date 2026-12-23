@@ -3,23 +3,19 @@
 ########################
 """
     AjiveRankDiagnostics{T}
-    
-    A struct to hold the diagnostics for the rank selection in AJIVE.
+
+Diagnostics for automatic AJIVE joint-rank selection.
 
 # Fields
-- `random_threshold::T`: The threshold computed from the random-direction bound. It 
-is the quantile of the largest singular values squared of random matrices with the 
-same dimensions as the data blocks.
-- `wedin_threshold::T`: The threshold computed from the Wedin bound. It is 
-the quantile of the largest singular values squared of the Wedin matrices for 
-each block.
-- `combined_threshold::T`: The combined threshold. It is used for joint-rank selection 
-and is the maximum of the random-direction and Wedin thresholds.
-- `random_samples::Vector{T}`: The simulated largest squared sigular values from rendom
-subspaces of the random-direction bound.
-- `wedin_samples::Vector{T}`: The simulated multi-blocks Wedin lower-bound values.
-- `block_wedin_samples::Vector{Vector{T}}`: The block-specific samples of the estimated 
-`sin(θ)` pertubation bound.
+- `random_threshold::T`: Upper quantile of the largest squared singular value
+  of the matrix formed by stacking transposed random score bases.
+- `wedin_threshold::T`: Lower quantile of the resampled bounds `K - Σₖ bₖ²`.
+- `combined_threshold::T`: Maximum of the two thresholds before accounting
+  for roundoff at the theoretical maximum `K`. See [`ajive`](@ref).
+- `random_samples::Vector{T}`: Simulated random-direction statistics.
+- `wedin_samples::Vector{T}`: Combined Wedin lower bounds, one per replicate.
+- `block_wedin_samples::Vector{Vector{T}}`: Clipped perturbation estimates
+  `bₖ` for each block and replicate.
 
 """
 struct AjiveRankDiagnostics{T}
@@ -52,7 +48,6 @@ regardless of the orientation supplied by the caller.
 - `Wi::Vector{Matrix{T}}`: Individual loadings, one `pᵢ×rᵢ` matrix per block,
   so that `I[i] = Wi[i] * Si[i]`.
 - `init_ranks::Vector{Int}`: Initial signal ranks used in AJIVE Step 1.
-- `requested_r::Int`: Candidate joint rank supplied to Step 2.
 - `r::Int`: Final joint rank after the optional Step-3 identifiability check.
 - `ri::Vector{Int}`: Final individual ranks, one per block.
 - `thresholds::Vector{T}`: Step-1 singular-value thresholds, one per block.
@@ -62,6 +57,9 @@ regardless of the orientation supplied by the caller.
   through the maximum possible fully joint rank `minimum(init_ranks)`.
 - `dropped_joint::Vector{Int}`: Candidate joint-component indices removed by the
   Step-3 identifiability check.
+- `rank_diagnostics::Union{Nothing,AjiveRankDiagnostics{T}}`: Diagnostics from
+  automatic joint-rank selection. `nothing` when the joint rank is supplied
+  explicitly.
 - `means::Vector{Vector{T}}`: Feature means removed from each canonical `pᵢ×n`
   block (zeros when `center=false`).
 - `centered::Bool`: Whether feature centering was performed.
@@ -76,7 +74,6 @@ struct Ajive{T}
     Si::Vector{Matrix{T}}
     Wi::Vector{Matrix{T}}
     init_ranks::Vector{Int}
-    requested_r::Int
     r::Int
     ri::Vector{Int}
     thresholds::Vector{T}
@@ -91,7 +88,7 @@ end
 
 
 #########
-# AJIVE # 
+# AJIVE #
 #########
 
 
@@ -100,18 +97,12 @@ end
         orientation::Symbol = :features_by_samples,
         center::Bool = true)
 
-Prepare the data blocks for AJIVE by centering across samples if requested, converting to Float64, and 
-ensuring consistent orientation, (features × samples (`pᵢ×n`)).  
+Copy the blocks to dense, finite Float64 matrices with features in rows
+and samples in columns. Set `orientation=:samples_by_features` to transpose
+the inputs. With `center=true`, subtract each feature mean across samples.
 
-# Arguments
-- `Xs`: Vector of data blocks, each a matrix of real numbers.
-- `orientation`: Symbol indicating the orientation of the input matrices (`:features_by_samples` or `:samples_by_features`).
-- `center`: Boolean indicating whether to center the features.
-
-# Value 
-- A tuple `(Xc, means, n)` where `Xc` is a vector of centered Float64 matrices in 
-canonical orientation (features × samples (`pᵢ×n`)), 
-`means` is a vector of feature means for each block, and `n` is the number of samples.
+Return the prepared blocks, the removed feature means (zeros when centering
+is disabled), and the shared sample count as `(Xc, means, n)`.
 """
 function _ajive_prepare_blocks(Xs::AbstractVector{<:AbstractMatrix{<:Real}};
     orientation::Symbol = :features_by_samples,
@@ -127,23 +118,28 @@ function _ajive_prepare_blocks(Xs::AbstractVector{<:AbstractMatrix{<:Real}};
     Xc = Vector{Matrix{Float64}}(undef, k)
     means = Vector{Vector{Float64}}(undef, k)
 
-    # Convert each block to the canonical orientation and type, and center if requested    
+    # Convert each block to the canonical orientation and type, and center if requested
     for b in 1:k
         X = Xs[b]
-        Y = if orientation === :features_by_samples
-            Float64.(X)
-        else
-            # Materialize the caller's n×p block directly into our canonical
-            # p×n Float64 layout in one allocation.
-            Float64.(permutedims(X))
-        end
+        # Centering can fill structural zeros, so always own a dense copy.
+        Y = Matrix{Float64}(orientation === :features_by_samples ? X : transpose(X))
 
         size(Y, 1) > 0 && size(Y, 2) > 0 ||
             throw(ArgumentError("AJIVE data blocks must be non-empty"))
+        all(isfinite, Y) ||
+            throw(ArgumentError("AJIVE block $b must contain finite Float64 values"))
 
         if center
             μ = mean(Y, dims = 2)
+            # The mean of a constant row can differ from its value by roundoff.
+            for i in axes(Y, 1)
+                if μ[i] != Y[i, 1] && all(==(Y[i, 1]), view(Y, i, :))
+                    μ[i] = Y[i, 1]
+                end
+            end
             Y .-= μ
+            all(isfinite, Y) ||
+                throw(ArgumentError("centering AJIVE block $b produced non-finite values"))
             means[b] = vec(μ)
         else
             means[b] = zeros(Float64, size(Y, 1))
@@ -161,7 +157,7 @@ end
 
 """
 
-    _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}, 
+    _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int},
     joint_rank::Union{Nothing,Int}, indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
 
 Check the validity of the initial, joint, and individual ranks for AJIVE data blocks.
@@ -175,25 +171,30 @@ Check the validity of the initial, joint, and individual ranks for AJIVE data bl
 # Throws
 - `ArgumentError` if any of the ranks are out of their valid ranges.
 """
-function _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}, 
+function _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int},
     joint_rank::Union{Nothing,Int}, indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
 
     k = length(Xs)
     length(init_ranks) == k ||
         throw(ArgumentError("one initial signal rank is required for each AJIVE block"))
 
-    # Validate that the initial signal ranks are within the valid range for each block    
+    # Validate that the initial signal ranks are within the valid range for each block
     for b in 1:k
-        # The maximum initial rank is one less than the minimum dimension of the block
-        max_init = min(size(Xs[b])...) - 1
-        # Validate that the initial rank is between 1 and max_init
+        min_dim = min(size(Xs[b])...)
+        max_init = min_dim - 1
         (1 <= init_ranks[b] <= max_init) ||
             throw(ArgumentError("initial signal rank for block $b must be between 1 and $max_init"))
+        if joint_rank === nothing && min_dim < 2 * init_ranks[b]
+            throw(ArgumentError("Wedin resampling for block $b requires both " *
+                "feature and sample counts to be at least twice its initial rank"))
+        end
     end
 
     # Validate that the joint rank is within the valid range
-    (0 <= joint_rank <= minimum(init_ranks)) ||
-        throw(ArgumentError("joint_rank must be between 0 and minimum(init_ranks)"))
+    if joint_rank !== nothing
+        0 <= joint_rank <= minimum(init_ranks) ||
+            throw(ArgumentError("joint_rank must be between 0 and minimum(init_ranks)"))
+    end
 
     # Validate the individual ranks if provided
     if indiv_ranks !== nothing
@@ -209,13 +210,19 @@ function _ajive_check_ranks(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}
     return nothing # All rank validations passed
 end
 
+# Use the prepared block's scale even after subtracting the joint component.
+# An exactly joint block can leave a residual made entirely of roundoff.
+_ajive_rank_tolerance(X, σmax) = max(size(X)...) * eps(Float64) * σmax
 
 """
     _ajive_initial_signal_svd(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int})
 
-Compute the initial signal SVD for each AJIVE data block. AJIVE Step 2 with a fixed joint rank: 
-vertically stack the transposed initial score-space bases and compute its SVD. 
-Returns a basis for the candidate common score directions and the corresponding singular values.
+Compute the initial signal-space SVD for each AJIVE data block (Step 1).
+For each block, retain the specified initial signal rank and construct the
+corresponding left and right singular-vector bases. Also compute the Step-1
+singular-value threshold used later for identifiability and individual-rank
+selection.
+
 
 # Arguments
 - `Xs`: A vector of Float64 matrices representing the AJIVE data blocks.
@@ -227,7 +234,7 @@ Returns a basis for the candidate common score directions and the corresponding 
 - `Vs`: A vector of matrices containing the right singular vectors for each block.
 - `thresholds`: A vector of thresholds for separating signal from noise for each block.
 - `init_svals`: A vector of vectors containing the initial singular values for each block.
-"""    
+"""
 function _ajive_initial_signal_svd(Xs::Vector{Matrix{Float64}}, init_ranks::Vector{Int})
 
     # Initialize the arrays for the initial signal SVD results
@@ -242,19 +249,23 @@ function _ajive_initial_signal_svd(Xs::Vector{Matrix{Float64}}, init_ranks::Vect
     for b in 1:k
         r = init_ranks[b]
         F = _safe_svd(Xs[b])
+        isfinite(F.S[1]) || throw(ArgumentError("singular values overflowed for block $b"))
+        tol = _ajive_rank_tolerance(Xs[b], F.S[1])
+        F.S[r] > tol || throw(ArgumentError(
+            "initial rank $r for block $b exceeds its numerical rank $(count(>(tol), F.S))"))
 
         # Extract the initial signal components from the SVD result
         init_svals[b] = Vector{Float64}(@view F.S[1:(r + 1)])
-        
-        # Compute the threshold for separating signal from noise (based on the original implementation of AJIVE)
-        thresholds[b] = (F.S[r] + F.S[r + 1]) / 2
-        
+
+        # Taking the difference first avoids overflow in the midpoint.
+        thresholds[b] = F.S[r + 1] + (F.S[r] - F.S[r + 1]) / 2
+
         # Extract the left singular vectors corresponding to the initial signal
         Us[b] = Matrix{Float64}(@view F.U[:, 1:r])
-        
+
         # Extract the singular values corresponding to the initial signal
         svals[b] = Vector{Float64}(@view F.S[1:r])
-        
+
         # Extract the right singular vectors corresponding to the initial signal
         Vs[b] = Matrix{Float64}(transpose(@view F.Vt[1:r, :]))
     end
@@ -264,31 +275,33 @@ end
 
 
 """
-    ajive_common_score_space(Vs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}, 
+    _ajive_common_score_space(Vs::Vector{Matrix{Float64}}, init_ranks::Vector{Int},
         n::Int)
 
-Compute the common score space from the right singular vectors of each block.
+Stack the transposed initial score bases and compute the leading
+`minimum(init_ranks)` right singular vectors and singular values for
+both fixed and automatic joint-rank selection.
 
 # Arguments
 - `Vs`: A vector of matrices containing the right singular vectors for each block.
 - `init_ranks`: A vector of initial signal ranks for each block.
-- `n`: The number of samples (columns) in each block.   
+- `n`: The number of samples (columns) in each block.
 
 # Values
-- `Vcommon`: A matrix containing the left singular vectors corresponding to the common score space.
-- `common_svals`: A vector containing the singular values corresponding to the common score space.      
+- `Vcommon`: A matrix containing the right singular vectors corresponding to the common score space.
+- `common_svals`: A vector containing the singular values corresponding to the common score space.
 
 """
 function _ajive_common_score_space(Vs::Vector{Matrix{Float64}}, init_ranks::Vector{Int}, n::Int)
 
-    # Compute the common score space by vertically stacking the transposed 
+    # Compute the common score space by vertically stacking the transposed
     # right singular vectors and computing their SVD
     total_rank = sum(init_ranks)
     M = Matrix{Float64}(undef, total_rank, n)
     firstrow = 1
-    
+
     # Fill the stacked matrix M with the transposed right singular vectors from each block
-    # This creates a combined matrix of all right singular vectors across blocks    
+    # This creates a combined matrix of all right singular vectors across blocks
     for b in eachindex(Vs)
         r = init_ranks[b]
         rows = firstrow:(firstrow + r - 1)
@@ -299,10 +312,10 @@ function _ajive_common_score_space(Vs::Vector{Matrix{Float64}}, init_ranks::Vect
     # Compute the SVD of the stacked matrix to find the common score space
     F = _safe_svd(M)
     max_joint_rank = minimum(init_ranks)
-    
-    # Extract the left singular vectors corresponding to the maximum possible joint rank
+
+    # Extract the right singular vectors corresponding to the maximum possible joint rank
     Vcommon = Matrix{Float64}(transpose(@view F.Vt[1:max_joint_rank, :]))
-    
+
     # Extract the singular values corresponding to the maximum possible joint rank
     common_svals = Vector{Float64}(@view F.S[1:max_joint_rank])
 
@@ -313,7 +326,8 @@ end
 # AJIVE random-direction bound #
 ################################
 """
-    ajive_random_orthonormal(n::Int, r::Int, rng::AbstractRNG)
+    _ajive_random_orthonormal(n::Int, r::Int, rng::AbstractRNG)
+
 Generate a random orthonormal matrix of size `n×r` using QR decomposition.
 
 # Arguments
@@ -322,25 +336,22 @@ Generate a random orthonormal matrix of size `n×r` using QR decomposition.
 - `rng`: The random number generator to use.
 
 # Values
-- `Q`: A random orthonormal matrix of size `n×r`.   
+- `Q`: A random orthonormal matrix of size `n×r`.
 
-*Notes:  A Gaussian matrix followed by QR is sufficient because AJIVE uses only
-the subspace spanned by the columns of Q, not the specific orthonormal basis.  The
-random-direction bound is used in AJIVE's Step 1 to estimate the largest 
-singular value of a random matrix with the same dimensions as the data block. 
-The bound is used to determine whether a candidate joint direction is strong enough 
-to be considered signal rather than noise.
+In Step 2, Gaussian QR generates a random score subspace. Only the span
+of the columns matters for the stacked random-direction statistic.
+
 """
 function _ajive_random_orthonormal(n::Int, r::Int, rng::AbstractRNG)
     # Validate that the random subspace dimension is within the valid range
     1 <= r <= n || throw(ArgumentError("random subspace dimension must satisfy 1 ≤ r ≤ n"))
-    
+
     # Generate a random n×r matrix with standard normal entries
     Z = randn(rng, n, r)
 
     # Perform QR decomposition to obtain an orthonormal basis for the random subspace
     F = qr!(Z)
-    
+
     return Matrix{Float64}(F.Q[:, 1:r])
 end
 
@@ -355,14 +366,14 @@ Compute the largest singular value squared of the matrix M.
 # Values
 - The largest singular value squared of the matrix M.
 
-*Notes: The computation uses the smaller Gram matrix instead of a full SVD, 
-which is useful because this quantity is evaluated repeatedly when simulating 
+*Notes: The computation uses the smaller Gram matrix instead of a full SVD,
+which is useful because this quantity is evaluated repeatedly when simulating
 the random-direction bound.*
 """
 function _ajive_largest_svalsq(M::Matrix{Float64})
     m, n = size(M)
 
-    # Compute the largest singular value squared of the matrix M using 
+    # Compute the largest singular value squared of the matrix M using
     # the eigenvalues of M*M' or M'*M, depending on the dimensions of M.
     if m <= n
         G = Symmetric(M * transpose(M))
@@ -377,9 +388,10 @@ end
     _ajive_random_direction_samples(n::Int, dims::Vector{Int};
         n_samples::Int = 1000,
         rng::AbstractRNG = Random.default_rng())
-        
-Generate samples of the largest singular value squared of a random matrix
-with the given dimensions.
+
+Simulate independent random score subspaces in dimension `n` with ranks
+`dims`. Record the largest squared singular value of the stacked transposed
+bases for each replicate. `_ajive_random_direction_bound` takes the quantile.
 
 # Arguments
 - `n`: The ambient dimension of the random matrix.
@@ -394,13 +406,13 @@ with the given dimensions.
 """
 function _ajive_random_direction_samples(n::Int, dims::Vector{Int};
     n_samples::Int = 1000,
-    rng::AbstractRNG = StableRNG(2026)) #Random.default_rng())
+    rng::AbstractRNG = Random.default_rng())
 
     # Validate the input parameters for generating random direction samples
     n > 0 || throw(ArgumentError("ambient sample-space dimension n must be positive"))
     length(dims) >= 2 || throw(ArgumentError("random-direction bound requires at least two subspaces"))
     n_samples > 0 || throw(ArgumentError("n_samples must be positive"))
-    
+
     # Validate that each random subspace dimension is between 1 and n
     all(r -> 1 <= r <= n, dims) ||
         throw(ArgumentError("every random subspace dimension must be between 1 and n"))
@@ -408,11 +420,11 @@ function _ajive_random_direction_samples(n::Int, dims::Vector{Int};
     # Compute the total rank of the stacked random subspaces
     total_rank = sum(dims)
 
-    # Initialize the matrix M to hold the stacked random subspaces and 
+    # Initialize the matrix M to hold the stacked random subspaces and
     # a vector to hold the largest singular value squared for each sample
     M = Matrix{Float64}(undef, total_rank, n)
 
-    # Initialize a vector to hold the largest singular value squared 
+    # Initialize a vector to hold the largest singular value squared
     # for each sample
     samples = Vector{Float64}(undef, n_samples)
 
@@ -421,11 +433,11 @@ function _ajive_random_direction_samples(n::Int, dims::Vector{Int};
         firstrow = 1
         for r in dims
             rows = firstrow:(firstrow + r - 1)
-            
-            # Generate a random orthonormal matrix of size n×r 
+
+            # Generate a random orthonormal matrix of size n×r
             # and fill the corresponding rows of M
             Q = _ajive_random_orthonormal(n, r, rng)
-            
+
             # Fill the corresponding rows of M with the transpose of Q
             @views M[rows, :] .= transpose(Q)
             firstrow += r
@@ -443,20 +455,19 @@ end
     percentile::Real = 0.95,
     rng::AbstractRNG = Random.default_rng())
 
-Compute the random-direction bound for AJIVE by generating samples of 
-the largest singular value squared of a random matrix with the given 
-dimensions and computing the requested quantile. 
+Return the requested quantile of the largest squared singular values
+from stacked transposed random score bases, together with the draws.
 
 # Arguments
 - `n`: The ambient dimension of the random matrix.
 - `dims`: A vector of dimensions for each random subspace.
-- `n_samples`: The number of samples to generate.       
+- `n_samples`: The number of samples to generate.
 - `percentile`: The quantile to compute for the random-direction bound.
 - `rng`: The random number generator to use.
 
 # Values
 - `threshold`: The computed random-direction bound (quantile of the samples).
-- `samples`: A vector of the largest singular value squared for each sample.    
+- `samples`: A vector of the largest singular value squared for each sample.
 
 *Notes: This function is used to compute the random-direction bound for AJIVE.*
 """
@@ -467,15 +478,15 @@ function _ajive_random_direction_bound(n::Int, dims::Vector{Int};
 
     # Validate the input parameters for generating the random-direction bound
     0 < percentile < 1 || throw(ArgumentError("percentile must lie strictly between 0 and 1"))
-    
-    # Generate random direction samples and compute the requested 
+
+    # Generate random direction samples and compute the requested
     # quantile as the threshold
     samples = _ajive_random_direction_samples(n, dims;
                 n_samples = n_samples, rng = rng)
-    # Compute the requested quantile of the samples to 
+    # Compute the requested quantile of the samples to
     # determine the threshold
     threshold = quantile(samples, Float64(percentile))
-    
+
     return threshold, samples
 end
 
@@ -517,21 +528,22 @@ function _ajive_random_orthogonal_subspace(basis::Matrix{Float64}, r::Int,
 
     # Generate a random matrix with the specified dimensions.
     Z = randn(rng, dim, r)
-    
+
     # Project random directions off the estimated signal subspace.
     Z .-= basis * (transpose(basis) * Z)
-    
-    # Perform a QR decomposition of the resulting matrix.
-    F = qr!(Z)
-    
-    return Matrix{Float64}(F.Q[:, 1:r])
+
+    # QR can amplify leakage into the signal space when the projected
+    # Gaussian draw is nearly singular. Reproject the normalized columns.
+    Q = Matrix(qr!(Z).Q)
+    Q .-= basis * (transpose(basis) * Q)
+    return Matrix(qr!(Q).Q)
 end
 
 
 """
     _ajive_wedin_samples(X::Matrix{Float64}, U::Matrix{Float64},
     svals::Vector{Float64}, V::Matrix{Float64};
-    n_samples::Int = 1000, rng::AbstractRNG = Random.default_rng()) 
+    n_samples::Int = 1000, rng::AbstractRNG = Random.default_rng())
 
 Estimate the block-specific Wedin perturbation distribution for one AJIVE data
 block in the paper's features x samples orientation.
@@ -548,7 +560,7 @@ then evaluates
 
 These samples estimate the unknown `sin(theta)` term in Wedin's bound.
 
-# Arguments 
+# Arguments
 - `X`: The data block matrix.
 - `U`: The left singular vectors of the initial signal approximation.
 - `svals`: The singular values of the initial signal approximation.
@@ -557,7 +569,7 @@ These samples estimate the unknown `sin(theta)` term in Wedin's bound.
 - `rng`: The random number generator to use.
 
 # Values
-- A vector of estimated `sin(theta)` values for the Wedin perturbation bound.
+- Clipped perturbation estimates, all ones if the denominator is zero.
 
 """
 function _ajive_wedin_samples(X::Matrix{Float64}, U::Matrix{Float64},
@@ -579,26 +591,26 @@ function _ajive_wedin_samples(X::Matrix{Float64}, U::Matrix{Float64},
     size(V, 1) - r >= r || throw(ArgumentError(
         "Wedin resampling for the sample-side signal basis requires n ≥ 2r"))
 
-    # Compute the smallest retained singular value, 
-    # which is used to normalize the perturbation ratio.    
+    # Compute the smallest retained singular value,
+    # which is used to normalize the perturbation ratio.
     sigma_min = svals[end]
     samples = Vector{Float64}(undef, n_samples)
 
     # A zero weakest retained singular value makes the perturbation ratio
     # unbounded; clipping by one gives the maximally conservative Wedin value.
-    if sigma_min <= eps(Float64)
+    if iszero(sigma_min)
         fill!(samples, 1.0)
         return samples
     end
 
-    # Generate Wedin samples by drawing random orthogonal 
+    # Generate Wedin samples by drawing random orthogonal
     # subspaces and computing the perturbation ratio.
     for s in 1:n_samples
         Vstar = _ajive_random_orthogonal_subspace(V, r, rng)
         Ustar = _ajive_random_orthogonal_subspace(U, r, rng)
 
         # Compute the noise levels in the right and left directions.
-        # This is done by computing the operator norm of the product 
+        # This is done by computing the operator norm of the product
         # of the data matrix and the random subspace.
         right_noise = opnorm(X * Vstar)
         left_noise = opnorm(transpose(X) * Ustar)
@@ -618,10 +630,16 @@ end
         percentile::Real = 0.05,
         rng::AbstractRNG = Random.default_rng())
 
-Estimate the AJIVE joint rank by combining the random-direction and Wedin
-bounds. The effective squared-singular-value cutoff is the larger of the two
-bounds, and the candidate joint rank is the number of common-space squared
-singular values above that cutoff.
+Estimate the multi-block Wedin lower-bound distribution used in AJIVE Step 2.
+
+For each Monte Carlo replicate, block-specific perturbation estimates `b_k`
+are combined as
+
+    K - sum(b_k^2)
+
+where `K` is the number of data blocks. The requested lower quantile of this
+distribution is returned as the Wedin threshold for squared singular values
+of the stacked score-space matrix.
 
 # Arguments
 - `Xs`: A vector of matrices containing the data for each block.
@@ -630,12 +648,12 @@ singular values above that cutoff.
 - `Vs`: A vector of matrices containing the right singular vectors for each block.
 - `n_samples`: The number of samples to generate for the Wedin bound.
 - `percentile`: The quantile to compute for the Wedin bound.
-- `rng`: The random number generator to use.    
+- `rng`: The random number generator to use.
 
 # Values
 - `threshold`: The computed Wedin bound (quantile of the samples).
-- `samples`: A vector of the Wedin perturbation estimates for each sample.
-- `block_samples`: A vector of vectors containing the block-specific Wedin 
+- `samples`: Combined lower bounds `K - Σₖ bₖ²`, one per replicate.
+- `block_samples`: A vector of vectors containing the block-specific Wedin
     samples for each block
 
 """
@@ -649,7 +667,7 @@ function _ajive_wedin_bound(Xs::Vector{Matrix{Float64}},
     # Validate the input parameters for generating the Wedin bound
     k = length(Xs)
 
-    # The Wedin bound requires at least two data blocks to compute 
+    # The Wedin bound requires at least two data blocks to compute
     # the perturbation distribution across blocks.
     k >= 2 || throw(ArgumentError("Wedin bound requires at least two data blocks"))
     length(Us) == k && length(svals) == k && length(Vs) == k ||
@@ -657,7 +675,6 @@ function _ajive_wedin_bound(Xs::Vector{Matrix{Float64}},
     n_samples > 0 || throw(ArgumentError("n_samples must be positive"))
     0 < percentile < 1 || throw(ArgumentError("percentile must lie strictly between 0 and 1"))
 
-    # Compute the block-specific Wedin samples for each data block
     block_samples = Vector{Vector{Float64}}(undef, k)
 
     # Compute the block-specific Wedin samples for each data block
@@ -679,24 +696,125 @@ function _ajive_wedin_bound(Xs::Vector{Matrix{Float64}},
     return threshold, samples, block_samples
 end
 
-
 """
-    _ajive_check_identifiability(Xs::Vector{Matrix{Float64}},
-    VJ::Matrix{Float64}, thresholds::Vector{Float64})    
+    _ajive_estimate_joint_rank(
+        Xs::Vector{Matrix{Float64}},
+        Us::Vector{Matrix{Float64}},
+        svals::Vector{Vector{Float64}},
+        Vs::Vector{Matrix{Float64}},
+        common_svals::Vector{Float64},
+        n::Int,
+        init_ranks::Vector{Int};
+        n_rand_samples::Int = 1000,
+        rand_percentile::Real = 0.95,
+        n_wedin_samples::Int = 1000,
+        wedin_percentile::Real = 0.05,
+        rng::AbstractRNG = Random.default_rng())
 
-Check the identifiability of the joint score space. A candidate joint 
-direction is retained only when its projection has singular-value 
-magnitude at least the Step-1 threshold in every block. Identifiable 
-means a candidate joint direction is supported by every data block 
-strongly enough to be considered real signal rather than noise.
+Count candidate directions whose squared common singular values pass
+the random-direction and Wedin bounds. The random comparison is strict.
+The Wedin comparison allows roundoff at the theoretical ceiling `K`,
+as described in [`ajive`](@ref).
 
 # Arguments
 - `Xs`: A vector of matrices containing the data for each block.
-- `VJ`: A matrix containing the left singular vectors corresponding to the joint score space.
+- `Us`: A vector of matrices containing the left singular vectors for each block.
+- `svals`: A vector of vectors containing the singular values for each block.
+- `Vs`: A vector of matrices containing the right singular vectors for each block.
+- `common_svals`: A vector of the common singular values.
+- `n`: The number of samples in each data block.
+- `init_ranks`: A vector of the initial ranks for each data block.
+
+# Keyword Arguments
+- `n_rand_samples`: The number of random samples to generate for the random direction bound.
+- `rand_percentile`: The quantile to compute for the random direction bound.
+- `n_wedin_samples`: The number of samples to generate for the Wedin bound.
+- `wedin_percentile`: The quantile to compute for the Wedin bound.
+- `rng`: The random number generator to use.
+
+# Values
+- `joint_rank`: The estimated joint rank.
+- `diagnostics`: A structure containing diagnostic information about the ranking process.
+"""
+function _ajive_estimate_joint_rank(
+    Xs::Vector{Matrix{Float64}},
+    Us::Vector{Matrix{Float64}},
+    svals::Vector{Vector{Float64}},
+    Vs::Vector{Matrix{Float64}},
+    common_svals::Vector{Float64},
+    n::Int,
+    init_ranks::Vector{Int};
+    n_rand_samples::Int = 1000,
+    rand_percentile::Real = 0.95,
+    n_wedin_samples::Int = 1000,
+    wedin_percentile::Real = 0.05,
+    rng::AbstractRNG = Random.default_rng()
+)
+
+    # Random-direction bound
+    random_threshold, random_samples =
+        _ajive_random_direction_bound(
+            n,
+            init_ranks;
+            n_samples = n_rand_samples,
+            percentile = rand_percentile,
+            rng = rng
+        )
+
+    # Wedin perturbation bound
+    wedin_threshold, wedin_samples, block_wedin_samples =
+        _ajive_wedin_bound(
+            Xs,
+            Us,
+            svals,
+            Vs;
+            n_samples = n_wedin_samples,
+            percentile = wedin_percentile,
+            rng = rng
+        )
+
+    # Retain the raw threshold for diagnostics, including at the ceiling K.
+    combined_threshold = max(random_threshold, wedin_threshold)
+    joint_rank = count(common_svals) do σ
+        _ajive_passes_bounds(σ^2, random_threshold, wedin_threshold, length(Xs))
+    end
+
+    # Create AjiveRankDiagnostics that will hold diagnostic information
+    # about the ranking process
+    diagnostics = AjiveRankDiagnostics{Float64}(
+        random_threshold,
+        wedin_threshold,
+        combined_threshold,
+        random_samples,
+        wedin_samples,
+        block_wedin_samples
+    )
+
+    return joint_rank, diagnostics
+end
+
+# At the theoretical maximum K, exact shared signals and the Wedin bound
+# can coincide to SVD precision. The random-direction test stays strict.
+function _ajive_passes_bounds(d², random_threshold, wedin_threshold, k)
+    near_max = k - 16 * eps(Float64) * k
+    return d² > random_threshold &&
+        (d² > wedin_threshold || (wedin_threshold >= near_max && d² >= near_max))
+end
+
+"""
+    _ajive_check_identifiability(Xs::Vector{Matrix{Float64}},
+    VJ::Matrix{Float64}, thresholds::Vector{Float64})
+
+Retain a candidate direction `v` only if `norm(Xs[b] * v)` is strictly
+greater than the Step-1 threshold for every block `b`.
+
+# Arguments
+- `Xs`: A vector of matrices containing the data for each block.
+- `VJ`: A matrix containing the right singular vectors corresponding to the joint score space.
 - `thresholds`: A vector of thresholds for each block.
 
 # Values
-- `VJ`: A matrix containing the left singular vectors corresponding to the identifiable joint score space.
+- `VJ`: A matrix containing the right singular vectors corresponding to the identifiable joint score space.
 - `dropped`: A vector containing the indices of the dropped components.
 
 """
@@ -706,54 +824,41 @@ function _ajive_check_identifiability(Xs::Vector{Matrix{Float64}},
     r = size(VJ, 2)
     r == 0 && return VJ, Int[]
 
-    # A component is identifiable when every block's projection meets its threshold
-    identifiable = [all(norm(Xs[b] * view(VJ, :, j)) >= thresholds[b] for b in eachindex(Xs)) for j in 1:r]
+    identifiable = [all(norm(Xs[b] * view(VJ, :, j)) > thresholds[b] for b in eachindex(Xs)) for j in 1:r]
     dropped = findall(!, identifiable)
 
     return Matrix{Float64}(VJ[:, identifiable]), dropped
 end
 
 """
-_ajive_final_decomposition(Xs::Vector{Matrix{Float64}},
-    VJ::Matrix{Float64}, thresholds::Vector{Float64};
-    indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
+    _ajive_final_decomposition(Xs, VJ, thresholds, init_svals; indiv_ranks = nothing)
 
-Perform the final decomposition of the AJIVE data blocks into 
-joint, individual, and residual components. Reconstruct the joint 
-components using the joint score space and compute 
-the individual components by projecting the residuals 
-onto the individual score spaces. 
-The residuals are computed as the difference between 
-the original data and the sum of the joint and individual 
-components.
+Project each prepared block onto the orthonormal joint basis `VJ`.
+Compute the individual factors from the SVD of the joint-orthogonal block
+and return the residual after subtracting both components.
 
-# Arguments
-- `Xs`: A vector of matrices containing the data for each block.
-- `VJ`: A matrix containing the left singular vectors corresponding to the joint score space.
-- `thresholds`: A vector of thresholds for each block.
-- `indiv_ranks`: (Optional) A vector of individual ranks for each 
-    block. When not provided, the individual ranks are determined 
-    by the number of singular values of the joint-orthogonal block 
-    above the thresholds.
+With `indiv_ranks=nothing`, retain singular values strictly above each block's
+Step-1 threshold. Validate explicit ranks against the numerical rank of the
+joint-orthogonal block using the original scale from `init_svals`.
 
 # Values
-- `J`: A vector of matrices containing the joint components for 
+- `J`: A vector of matrices containing the joint components for
     each block.
-- `Iblocks`: A vector of matrices containing the individual 
+- `Iblocks`: A vector of matrices containing the individual
     components for each block.
-- `E`: A vector of matrices containing the residual components 
+- `E`: A vector of matrices containing the residual components
     for each block.
-- `U`: A vector of matrices containing the joint loadings for 
-    each block.   
-- `Si`: A vector of matrices containing the individual scores 
+- `U`: A vector of matrices containing the joint loadings for
+    each block.
+- `Si`: A vector of matrices containing the individual scores
     for each block.
-- `Wi`: A vector of matrices containing the individual loadings 
+- `Wi`: A vector of matrices containing the individual loadings
     for each block.
-- `ri`: A vector of integers containing the individual ranks 
+- `ri`: A vector of integers containing the individual ranks
     for each block.
 """
 function _ajive_final_decomposition(Xs::Vector{Matrix{Float64}},
-    VJ::Matrix{Float64}, thresholds::Vector{Float64};
+    VJ::Matrix{Float64}, thresholds::Vector{Float64}, init_svals::Vector{Vector{Float64}};
     indiv_ranks::Union{Nothing,Vector{Int}} = nothing)
 
     k = length(Xs)
@@ -769,7 +874,7 @@ function _ajive_final_decomposition(Xs::Vector{Matrix{Float64}},
     Wi = Vector{Matrix{Float64}}(undef, k)
     ri = Vector{Int}(undef, k)
 
-    # Compute the joint, individual, and 
+    # Compute the joint, individual, and
     # residual components for each block
     for b in 1:k
         X = Xs[b]
@@ -786,7 +891,7 @@ function _ajive_final_decomposition(Xs::Vector{Matrix{Float64}},
             Xorth = X - J[b]
         end
 
-        # Compute the individual components for the current 
+        # Compute the individual components for the current
         # block
         F = _safe_svd(Xorth)
         # Determine the individual rank for the current block,
@@ -796,6 +901,12 @@ function _ajive_final_decomposition(Xs::Vector{Matrix{Float64}},
         max_indiv = min(p, n - r)
         0 <= rb <= max_indiv ||
             throw(ArgumentError("individual rank for block $b must be between 0 and $max_indiv after the final joint-rank check"))
+        if indiv_ranks !== nothing && rb > 0
+            tol = _ajive_rank_tolerance(X, init_svals[b][1])
+            F.S[rb] > tol || throw(ArgumentError(
+                "individual rank $rb for block $b exceeds the numerical rank " *
+                "$(count(>(tol), F.S)) after removing the joint component"))
+        end
         ri[b] = rb
 
         # Compute the individual components for the current block
@@ -810,7 +921,7 @@ function _ajive_final_decomposition(Xs::Vector{Matrix{Float64}},
         end
 
         # Compute the residuals for the current block
-        E[b] = X - J[b] - Iblocks[b]
+        E[b] = Xorth - Iblocks[b]
     end
 
     return J, Iblocks, E, U, Si, Wi, ri
@@ -838,18 +949,19 @@ This implementation follows the three-step AJIVE construction of Feng, Jiang,
 Hannig & Marron (2018) using the paper's features × samples convention
 (`pᵢ×n`) internally. When `joint_rank` is `:auto` (default) or `nothing`, Step 2
 estimates it from the random-direction and Wedin bounds. Supplying an integer
-keeps the deterministic fixed-rank behavior from Milestone 1.
+between zero and `minimum(init_ranks)` fixes the candidate rank and skips both simulations.
 
 # Arguments
-- `Xs`: At least two data blocks containing the same samples in the same order.
+- `Xs`: At least two finite data blocks containing the same samples in the same order.
 - `init_ranks::Vector{Int}`: Initial signal rank for each block. Because the
-  associated Step-1 threshold uses `σᵣ` and `σᵣ₊₁`, each rank must be at most
-  `min(pᵢ,n)-1`.
+  associated Step-1 threshold uses `σᵣ` and `σᵣ₊₁`, each rank must lie in
+  `1:(min(pᵢ,n)-1)` and cannot exceed the prepared block's numerical rank.
 - `joint_rank`: Candidate joint rank. When `nothing` or `:auto` (default),
   estimate the rank from the random-direction and Wedin bounds.
 - `indiv_ranks`: Optional individual ranks. When omitted, Step 3 estimates each
   rank by retaining singular values larger than the corresponding Step-1
-  threshold.
+  threshold. Explicit ranks must be nonnegative and supported by the
+  numerical rank after removing the joint component.
 - `orientation::Symbol`: `:features_by_samples` (default) for `pᵢ×n` input, or
   `:samples_by_features` for `n×pᵢ` input. The latter is materialized once as
   `pᵢ×n` before the AJIVE computation.
@@ -870,12 +982,14 @@ keeps the deterministic fixed-rank behavior from Milestone 1.
 
 # Value
 An [`Ajive`](@ref) object. `J`, `I`, and `E` are always returned in the canonical
-features × samples orientation and decompose the centered canonical blocks:
-`X_centered = J + I + E`.
+features × samples orientation. Their sum reconstructs each prepared block.
+To recover the original block in canonical orientation, use
+`(m.J[k] + m.I[k] + m.E[k]) .+ m.means[k]`. With `center=false`, these means
+are zero. The candidate rank is `m.r + length(m.dropped_joint)`.
 
-When the joint rank is estimated automatically, `m.rank_diagnostics` contains
-both simulated null distributions and their thresholds. When an integer joint
-rank is supplied, `m.rank_diagnostics === nothing`.
+In automatic mode, `m.rank_diagnostics` contains the random-direction null
+distribution, Wedin lower-bound draws, and their thresholds. An integer
+joint rank gives `m.rank_diagnostics === nothing`.
 
 # Notes
 The common normalized scores are stored in `m.S` with shape `r×n`. Their
@@ -883,10 +997,20 @@ transpose is the orthonormal basis `V_J` of the estimated joint score subspace.
 The implementation avoids explicitly forming the `n×n` projector
 `V_J * V_J'`; instead each joint block is computed as `(X * V_J) * V_J'`.
 
+For numerical rank checks, singular values must exceed
+`max(pₖ, n) * eps(Float64) * σ₁(Xₖ)` using the prepared block's scale.
+A tie across the initial rank boundary makes the retained space nonunique.
+
+Random score bases use dimension `n` even for centered data. The squared
+common singular value must strictly exceed the random threshold and normally
+also the Wedin threshold. If both the value and Wedin threshold are at least
+`K - 16 * eps(Float64) * K`, the Wedin test accepts the direction to allow
+for roundoff in noiseless shared signals. Here `K` is the number of blocks.
+
 The Wedin resampling method draws an `r_k`-dimensional random subspace in the
 orthogonal complement of each estimated rank-`r_k` signal space. Consequently,
 for automatic rank estimation this implementation requires both `p_k ≥ 2r_k`
-and `n ≥ 2r_k` for every block. A supplied `joint_rank` bypasses Wedin
+and `n ≥ 2r_k` for every block. An integer `joint_rank` bypasses Wedin
 resampling and therefore does not impose this additional condition.
 
 """
@@ -912,10 +1036,17 @@ function ajive(Xs::AbstractVector{<:AbstractMatrix{<:Real}};
         throw(ArgumentError("joint_rank must be an integer, nothing, or :auto"))
     end
 
-    # Prepare the data blocks: center if requested, ensure Float64 type, 
+    # Prepare the data blocks: center if requested, ensure Float64 type,
     # and check dimensions
     Xc, means, n = _ajive_prepare_blocks(Xs; orientation = orientation, center = center)
     _ajive_check_ranks(Xc, init_ranks, joint_rank_fixed, indiv_ranks)
+    if joint_rank_fixed === nothing
+        # Validate both simulations before either can advance the caller's RNG.
+        n_rand_samples > 0 || throw(ArgumentError("n_rand_samples must be positive"))
+        n_wedin_samples > 0 || throw(ArgumentError("n_wedin_samples must be positive"))
+        0 < rand_percentile < 1 || throw(ArgumentError("rand_percentile must lie strictly between 0 and 1"))
+        0 < wedin_percentile < 1 || throw(ArgumentError("wedin_percentile must lie strictly between 0 and 1"))
+    end
 
     # Step 1: initial signal-space extraction.
     Us, svals, Vs, thresholds, init_svals =
@@ -924,9 +1055,7 @@ function ajive(Xs::AbstractVector{<:AbstractMatrix{<:Real}};
     # Step 2: flag-mean/common score-space SVD.
     Vcommon, common_svals = _ajive_common_score_space(Vs, init_ranks, n)
 
-    # Step 2a: estimate the joint rank if not fixed by the user. 
-    # The candidate joint rank is the number of common-space singular 
-    # values above the larger of the random-direction and Wedin bounds.
+    # Step 2a: estimate the candidate rank unless the caller supplied it.
     rank_diagnostics = nothing
     candidate_r = if joint_rank_fixed === nothing
         rhat, diagnostics = _ajive_estimate_joint_rank(
@@ -955,13 +1084,13 @@ function ajive(Xs::AbstractVector{<:AbstractMatrix{<:Real}};
 
     # Step 3b: block-specific joint, individual, and residual matrices.
     J, Iblocks, E, U, Si, Wi, ri = _ajive_final_decomposition(
-        Xc, VJ, thresholds; indiv_ranks = indiv_ranks)
+        Xc, VJ, thresholds, init_svals; indiv_ranks = indiv_ranks)
 
-    # Compute the common normalized scores matrix S as the transpose of VJ    
+    # Compute the common normalized scores matrix S as the transpose of VJ
     S = Matrix{Float64}(transpose(VJ))
 
     return Ajive{Float64}(J, Iblocks, E, S, U, Si, Wi,
-        copy(init_ranks), candidate_r, r, ri, thresholds, init_svals,
+        copy(init_ranks), r, ri, thresholds, init_svals,
         common_svals, dropped_joint, rank_diagnostics, means, center, orientation)
 end
 
