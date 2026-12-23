@@ -6,6 +6,7 @@ These are the functions and types exported by `BigRiverEssence.jl`.
 
 ```@autodocs
 Modules = [BigRiverEssence]
+Pages = ["pca.jl", "spca.jl", "pmd.jl", "nmf.jl", "cca.jl", "scca.jl", "jive.jl", "plskern.jl", "plsda.jl", "splsda.jl", "mofa.jl"]
 Private = false
 Order = [:function, :type]
 ```
