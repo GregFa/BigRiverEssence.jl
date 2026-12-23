@@ -3,7 +3,7 @@ using Aqua
 using MultivariateStats: MultivariateStats
 using BigRiverEssence
 using Test
-using LinearAlgebra, Statistics, Random, DelimitedFiles
+using LinearAlgebra, Statistics, Random, DelimitedFiles, StableRNGs
 
 # ── shared tolerances ───────────────────────────────────────────────────────
 # Each is a DIFFERENCE magnitude (smaller = stricter). Use directly as a bound
@@ -34,6 +34,9 @@ const tol_r     = 1e-3
 	end
 	@testset "Nonnegative Matrix Factorization (nmf)" begin
 		include("nmf_test.jl")
+	end
+	@testset "Multi-Omics Factor Analysis (mofa)" begin
+		include("mofa_test.jl")
 	end
 	@testset "Penalized Matrix Decomposition (pmd)" begin
 		include("pmd_test.jl")
