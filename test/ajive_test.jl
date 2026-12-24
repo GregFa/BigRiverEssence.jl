@@ -166,6 +166,24 @@ end
     @test all(x -> 1.0 <= x <= length(dims) + 100eps(Float64), a)
 end
 
+@testset "AJIVE random-direction workspace reuse" begin
+    # Compare both Gram matrix orientations and the square case with a
+    # direct SVD of the stacked bases, using the same Gaussian draws.
+    for (n, dims) in ((40, [1, 4, 2]), (12, [5, 3, 4]), (9, [4, 3, 4]))
+        rng = MersenneTwister(47)
+        ref_rng = copy(rng)
+        samples = BigRiverEssence._ajive_random_direction_samples(n, dims;
+            n_samples = 12, rng = rng)
+        expected = map(1:12) do _
+            bases = [Matrix(qr(randn(ref_rng, n, r)).Q) for r in dims]
+            M = reduce(vcat, transpose.(bases))
+            first(svdvals(M))^2
+        end
+        @test samples ≈ expected rtol = tol_ord
+        @test rand(rng, UInt64) == rand(ref_rng, UInt64)
+    end
+end
+
 @testset "AJIVE random-direction bound is requested quantile" begin
     rng = MersenneTwister(17)
     threshold, samples = BigRiverEssence._ajive_random_direction_bound(
@@ -214,6 +232,15 @@ end
     U, s, V, _, _ = B._ajive_initial_signal_svd([Xweak], [4])
     weak = B._ajive_wedin_samples(Xweak, U[1], s[1], V[1]; n_samples = 100, rng = rng)
     @test maximum(weak) < 0.05
+end
+
+@testset "AJIVE Wedin operator norms across scales" begin
+    rng = MersenneTwister(23)
+    for r in (1, 3), scale in (0.0, 1e-200, 1.0, 1e200)
+        A = scale * randn(rng, 17, r)
+        expected = opnorm(A)
+        @test BigRiverEssence._ajive_wedin_opnorm!(A) ≈ expected rtol = tol_ord
+    end
 end
 
 @testset "AJIVE Wedin workspace reuse" begin

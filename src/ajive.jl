@@ -325,6 +325,14 @@ end
 ################################
 # AJIVE random-direction bound #
 ################################
+
+# Materialize only the thin Q in a separate destination. The factorization
+# overwrites Z, and Q can be a contiguous block of columns in a larger matrix.
+function _ajive_thin_qr!(Q::StridedMatrix{Float64}, Z::Matrix{Float64})
+    copyto!(Q, I)
+    return lmul!(qr!(Z).Q, Q)
+end
+
 """
     _ajive_random_orthonormal(n::Int, r::Int, rng::AbstractRNG)
 
@@ -346,13 +354,8 @@ function _ajive_random_orthonormal(n::Int, r::Int, rng::AbstractRNG)
     # Validate that the random subspace dimension is within the valid range
     1 <= r <= n || throw(ArgumentError("random subspace dimension must satisfy 1 ≤ r ≤ n"))
 
-    # Generate a random n×r matrix with standard normal entries
     Z = randn(rng, n, r)
-
-    # Perform QR decomposition to obtain an orthonormal basis for the random subspace
-    F = qr!(Z)
-
-    return Matrix{Float64}(F.Q[:, 1:r])
+    return _ajive_thin_qr!(similar(Z), Z)
 end
 
 """
@@ -371,17 +374,19 @@ which is useful because this quantity is evaluated repeatedly when simulating
 the random-direction bound.*
 """
 function _ajive_largest_svalsq(M::Matrix{Float64})
-    m, n = size(M)
+    d = min(size(M)...)
+    return _ajive_largest_svalsq!(Matrix{Float64}(undef, d, d), M)
+end
 
-    # Compute the largest singular value squared of the matrix M using
-    # the eigenvalues of M*M' or M'*M, depending on the dimensions of M.
-    if m <= n
-        G = Symmetric(M * transpose(M))
+# The eigensolver can overwrite the smaller Gram matrix on every draw.
+function _ajive_largest_svalsq!(G::Matrix{Float64}, M::AbstractMatrix{Float64})
+    if size(M, 1) <= size(M, 2)
+        mul!(G, M, transpose(M))
     else
-        G = Symmetric(transpose(M) * M)
+        mul!(G, transpose(M), M)
     end
-
-    return eigmax(G)
+    d = size(G, 1)
+    return first(eigvals!(Symmetric(G), d:d))
 end
 
 """
@@ -417,32 +422,24 @@ function _ajive_random_direction_samples(n::Int, dims::Vector{Int};
     all(r -> 1 <= r <= n, dims) ||
         throw(ArgumentError("every random subspace dimension must be between 1 and n"))
 
-    # Compute the total rank of the stacked random subspaces
+    # Store the transpose of the stack so QR can fill its columns directly.
+    # Keep dense Gaussian buffers to preserve the RNG's matrix sampling path.
     total_rank = sum(dims)
-
-    # Initialize the matrix M to hold the stacked random subspaces and
-    # a vector to hold the largest singular value squared for each sample
-    M = Matrix{Float64}(undef, total_rank, n)
-
-    # Initialize a vector to hold the largest singular value squared
-    # for each sample
+    Mt = Matrix{Float64}(undef, n, total_rank)
+    draws = [Matrix{Float64}(undef, n, r) for r in dims]
+    d = min(n, total_rank)
+    G = Matrix{Float64}(undef, d, d)
     samples = Vector{Float64}(undef, n_samples)
 
-    # Generate random direction samples by creating random orthonormal subspaces
     for s in 1:n_samples
-        firstrow = 1
-        for r in dims
-            rows = firstrow:(firstrow + r - 1)
-
-            # Generate a random orthonormal matrix of size n×r
-            # and fill the corresponding rows of M
-            Q = _ajive_random_orthonormal(n, r, rng)
-
-            # Fill the corresponding rows of M with the transpose of Q
-            @views M[rows, :] .= transpose(Q)
-            firstrow += r
+        firstcol = 1
+        for Z in draws
+            lastcol = firstcol + size(Z, 2) - 1
+            randn!(rng, Z)
+            _ajive_thin_qr!(view(Mt, :, firstcol:lastcol), Z)
+            firstcol = lastcol + 1
         end
-        samples[s] = _ajive_largest_svalsq(M)
+        samples[s] = _ajive_largest_svalsq!(G, transpose(Mt))
     end
 
     return samples
@@ -539,8 +536,7 @@ function _ajive_project_qr!(Q::Matrix{Float64}, Z::Matrix{Float64},
     mul!(coeffs, transpose(basis), Z)
     mul!(Q, basis, coeffs)
     Z .-= Q
-    copyto!(Q, I)
-    return lmul!(qr!(Z).Q, Q)
+    return _ajive_thin_qr!(Q, Z)
 end
 
 # The caller validates the complement dimension and supplies two distinct
@@ -552,6 +548,12 @@ function _ajive_random_orthogonal_subspace!(Q::Matrix{Float64}, work::Matrix{Flo
     _ajive_project_qr!(work, Q, basis, coeffs)
     # Reproject the normalized columns to limit leakage from nearly singular draws.
     return _ajive_project_qr!(Q, work, basis, coeffs)
+end
+
+# Wedin products are nonempty and disposable. Use the same singular-value
+# calculation as opnorm, retaining its vector path for a single column.
+function _ajive_wedin_opnorm!(A::Matrix{Float64})
+    return size(A, 2) == 1 ? opnorm(A) : first(svdvals!(A))
 end
 
 
@@ -627,8 +629,8 @@ function _ajive_wedin_samples(X::Matrix{Float64}, U::Matrix{Float64},
         _ajive_random_orthogonal_subspace!(Vstar, Xt_Ustar, coeffs, V, rng)
         _ajive_random_orthogonal_subspace!(Ustar, X_Vstar, coeffs, U, rng)
 
-        right_noise = opnorm(mul!(X_Vstar, X, Vstar))
-        left_noise = opnorm(mul!(Xt_Ustar, transpose(X), Ustar))
+        right_noise = _ajive_wedin_opnorm!(mul!(X_Vstar, X, Vstar))
+        left_noise = _ajive_wedin_opnorm!(mul!(Xt_Ustar, transpose(X), Ustar))
         samples[s] = min(max(right_noise, left_noise) / sigma_min, 1.0)
     end
 
