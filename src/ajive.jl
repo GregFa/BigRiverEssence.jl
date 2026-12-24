@@ -526,17 +526,32 @@ function _ajive_random_orthogonal_subspace(basis::Matrix{Float64}, r::Int,
         "Wedin resampling needs an r-dimensional subspace orthogonal to a rank-r basis; " *
         "require ambient dimension ≥ 2r (got dimension=$dim, r=$r)"))
 
-    # Generate a random matrix with the specified dimensions.
-    Z = randn(rng, dim, r)
+    return _ajive_random_orthogonal_subspace!(similar(basis), similar(basis),
+        Matrix{Float64}(undef, r, r), basis, rng)
+end
 
-    # Project random directions off the estimated signal subspace.
-    Z .-= basis * (transpose(basis) * Z)
+# Orthogonalize Z against basis and write the thin QR basis into Q.
+# Z is overwritten by the QR factors. Q first holds the projection so the
+# subtraction retains the rounding of Z .-= basis * (basis' * Z).
+function _ajive_project_qr!(Q::Matrix{Float64}, Z::Matrix{Float64},
+    basis::Matrix{Float64}, coeffs::Matrix{Float64})
 
-    # QR can amplify leakage into the signal space when the projected
-    # Gaussian draw is nearly singular. Reproject the normalized columns.
-    Q = Matrix(qr!(Z).Q)
-    Q .-= basis * (transpose(basis) * Q)
-    return Matrix(qr!(Q).Q)
+    mul!(coeffs, transpose(basis), Z)
+    mul!(Q, basis, coeffs)
+    Z .-= Q
+    copyto!(Q, I)
+    return lmul!(qr!(Z).Q, Q)
+end
+
+# The caller validates the complement dimension and supplies two distinct
+# basis-sized buffers and an r × r coefficient matrix.
+function _ajive_random_orthogonal_subspace!(Q::Matrix{Float64}, work::Matrix{Float64},
+    coeffs::Matrix{Float64}, basis::Matrix{Float64}, rng::AbstractRNG)
+
+    randn!(rng, Q)
+    _ajive_project_qr!(work, Q, basis, coeffs)
+    # Reproject the normalized columns to limit leakage from nearly singular draws.
+    return _ajive_project_qr!(Q, work, basis, coeffs)
 end
 
 
@@ -603,17 +618,17 @@ function _ajive_wedin_samples(X::Matrix{Float64}, U::Matrix{Float64},
         return samples
     end
 
-    # Generate Wedin samples by drawing random orthogonal
-    # subspaces and computing the perturbation ratio.
+    # Once both bases are ready, their QR workspaces can hold the noise
+    # products X * Vstar (p × r) and X' * Ustar (n × r), respectively.
+    Ustar, Vstar = similar(U), similar(V)
+    X_Vstar, Xt_Ustar = similar(U), similar(V)
+    coeffs = Matrix{Float64}(undef, r, r)
     for s in 1:n_samples
-        Vstar = _ajive_random_orthogonal_subspace(V, r, rng)
-        Ustar = _ajive_random_orthogonal_subspace(U, r, rng)
+        _ajive_random_orthogonal_subspace!(Vstar, Xt_Ustar, coeffs, V, rng)
+        _ajive_random_orthogonal_subspace!(Ustar, X_Vstar, coeffs, U, rng)
 
-        # Compute the noise levels in the right and left directions.
-        # This is done by computing the operator norm of the product
-        # of the data matrix and the random subspace.
-        right_noise = opnorm(X * Vstar)
-        left_noise = opnorm(transpose(X) * Ustar)
+        right_noise = opnorm(mul!(X_Vstar, X, Vstar))
+        left_noise = opnorm(mul!(Xt_Ustar, transpose(X), Ustar))
         samples[s] = min(max(right_noise, left_noise) / sigma_min, 1.0)
     end
 

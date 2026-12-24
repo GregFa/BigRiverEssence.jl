@@ -216,6 +216,34 @@ end
     @test maximum(weak) < 0.05
 end
 
+@testset "AJIVE Wedin workspace reuse" begin
+    B = BigRiverEssence
+    # Evaluate the two projections directly, independently of the reused buffers.
+    function reference_draw(rng, H)
+        Z = randn(rng, size(H))
+        Q = Matrix(qr(Z - H * (H' * Z)).Q)
+        return Matrix(qr(Q - H * (H' * Q)).Q)
+    end
+
+    for (p, n, r) in ((7, 13, 1), (17, 9, 3), (8, 8, 4))
+        X = randn(MersenneTwister(12), p, n)
+        F = svd(X)
+        U, s, V = F.U[:, 1:r], F.S[1:r], F.V[:, 1:r]
+        inputs = copy.((X, U, s, V))
+        rng = MersenneTwister(41)
+        ref_rng = copy(rng)
+        draws = B._ajive_wedin_samples(X, U, s, V; n_samples = 12, rng = rng)
+        expected = map(1:12) do _
+            Vstar = reference_draw(ref_rng, V)
+            Ustar = reference_draw(ref_rng, U)
+            min(max(opnorm(X * Vstar), opnorm(X' * Ustar)) / s[end], 1.0)
+        end
+        @test draws ≈ expected rtol = tol_ord
+        @test rand(rng, UInt64) == rand(ref_rng, UInt64)
+        @test (X, U, s, V) == inputs
+    end
+end
+
 @testset "AJIVE automatic rank, seeded diagnostics and prepared blocks" begin
     rng = MersenneTwister(123)
     z = randn(rng, 1, 30)
